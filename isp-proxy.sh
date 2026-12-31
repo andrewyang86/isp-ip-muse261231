@@ -239,10 +239,6 @@ if split:
     outbounds.append(
         {"type": "socks", "tag": "warp-out", "server": "127.0.0.1",
          "server_port": int(os.environ["WARP_PORT"]), "version": "5"})
-    # Muse/Meta 的 UDP(QUIC)经 SOCKS 通道不稳时会出现页面能开、消息发不出;
-    # 拒绝 UDP 迫使客户端回落 TCP,长连接更可靠。
-    rules.append({"domain_suffix": meta_domains, "network": "udp",
-                  "action": "reject"})
     rules.append({"domain_suffix": meta_domains, "action": "resolve",
                   "server": "dns-warp", "strategy": "prefer_ipv6"})
     rules.append({"domain_suffix": meta_domains, "outbound": "warp-out"})
