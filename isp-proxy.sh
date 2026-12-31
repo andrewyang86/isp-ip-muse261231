@@ -40,6 +40,9 @@ SPLIT_FILE="$STATE_DIR/muse-warp-split"
 # Muse 登录/聊天会经过 muse.ai 及 Meta 基础设施域名;整组走 WARP,
 # 避免登录域名走 ISP、聊天域名走 WARP 时出口来回跳。
 META_DOMAINS="muse.ai meta.com meta.ai facebook.com facebook.net fb.com fbcdn.net fbsbx.com instagram.com cdninstagram.com messenger.com whatsapp.com whatsapp.net threads.com threads.net"
+# 部分 Muse 连接只带 IP、不带域名,SNI 也嗅不到,域名规则匹配不上会误走 ISP;
+# 按 Meta(AS32934)地址段兜底,命中同样走 WARP。
+META_CIDRS="31.13.24.0/21 31.13.64.0/18 45.64.40.0/22 57.141.0.0/16 57.142.0.0/16 57.143.0.0/16 57.144.0.0/16 57.145.0.0/16 57.146.0.0/16 57.147.0.0/16 57.148.0.0/16 57.149.0.0/16 66.220.144.0/20 69.63.176.0/20 69.171.224.0/19 74.119.76.0/22 103.4.96.0/22 129.134.0.0/16 157.240.0.0/16 173.252.64.0/18 179.60.192.0/22 185.60.216.0/22 204.15.20.0/22 2a03:2880::/29 2620:0:1c00::/40"
 
 red()   { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
@@ -204,7 +207,7 @@ write_router_config() {
   local split=0
   [ -f "$SPLIT_FILE" ] && split=1
   PROXY_FILE="$PROXY_FILE" ROUTER_CONFIG="$ROUTER_CONFIG" ISP_PORT="$ISP_PORT" \
-  WARP_PORT="$WARP_PORT" MUSE_WARP_SPLIT="$split" META_DOMAINS="$META_DOMAINS" python3 - <<'PYEOF'
+  WARP_PORT="$WARP_PORT" MUSE_WARP_SPLIT="$split" META_DOMAINS="$META_DOMAINS" META_CIDRS="$META_CIDRS" python3 - <<'PYEOF'
 import json, os, sys
 with open(os.environ["PROXY_FILE"], encoding="utf-8") as f:
     p = json.load(f)
@@ -242,6 +245,9 @@ if split:
     rules.append({"domain_suffix": meta_domains, "action": "resolve",
                   "server": "dns-warp", "strategy": "prefer_ipv6"})
     rules.append({"domain_suffix": meta_domains, "outbound": "warp-out"})
+    meta_cidrs = os.environ.get("META_CIDRS", "").split()
+    if meta_cidrs:
+        rules.append({"ip_cidr": meta_cidrs, "outbound": "warp-out"})
 # 其余域名在通道内经 ISP 出口 DoH 解析,只取 IPv4(ISP 出口是 IPv4),
 # 解析器看到的是 ISP IP,不会看到 VPS 原始 IP
 rules.append({"action": "resolve", "server": "dns-isp", "strategy": "ipv4_only"})
