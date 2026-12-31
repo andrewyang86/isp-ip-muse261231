@@ -245,12 +245,19 @@ if split:
     rules.append({"domain_suffix": meta_domains, "action": "resolve",
                   "server": "dns-warp", "strategy": "prefer_ipv6"})
     rules.append({"domain_suffix": meta_domains, "outbound": "warp-out"})
+    # 其余域名先经 ISP 出口 DoH 解析(只取 IPv4,解析器看到 ISP IP),
+    # 解析后再查 Meta 地址段:目标是未收录域名时,ip_cidr 在解析前
+    # 匹配不到 IP,不这样排会误走 ISP。
+    rules.append({"action": "resolve", "server": "dns-isp",
+                  "strategy": "ipv4_only"})
     meta_cidrs = os.environ.get("META_CIDRS", "").split()
     if meta_cidrs:
         rules.append({"ip_cidr": meta_cidrs, "outbound": "warp-out"})
-# 其余域名在通道内经 ISP 出口 DoH 解析,只取 IPv4(ISP 出口是 IPv4),
-# 解析器看到的是 ISP IP,不会看到 VPS 原始 IP
-rules.append({"action": "resolve", "server": "dns-isp", "strategy": "ipv4_only"})
+else:
+    # 其余域名在通道内经 ISP 出口 DoH 解析,只取 IPv4(ISP 出口是 IPv4),
+    # 解析器看到的是 ISP IP,不会看到 VPS 原始 IP
+    rules.append({"action": "resolve", "server": "dns-isp",
+                  "strategy": "ipv4_only"})
 rules.append({"outbound": "isp-out"})
 cfg = {
     "log": {"level": "warn"},
