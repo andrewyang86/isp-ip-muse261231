@@ -39,7 +39,7 @@ WARP_PORT="${ISP_WARP_PORT:-40000}"
 SPLIT_FILE="$STATE_DIR/muse-warp-split"
 # Muse 登录/聊天会经过 muse.ai 及 Meta 基础设施域名;整组走 WARP,
 # 避免登录域名走 ISP、聊天域名走 WARP 时出口来回跳。
-META_DOMAINS="muse.ai meta.com facebook.com facebook.net fbcdn.net fbsbx.com instagram.com cdninstagram.com messenger.com whatsapp.com whatsapp.net threads.com threads.net"
+META_DOMAINS="muse.ai meta.com meta.ai facebook.com facebook.net fb.com fbcdn.net fbsbx.com instagram.com cdninstagram.com messenger.com whatsapp.com whatsapp.net threads.com threads.net"
 
 red()   { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
@@ -239,6 +239,10 @@ if split:
     outbounds.append(
         {"type": "socks", "tag": "warp-out", "server": "127.0.0.1",
          "server_port": int(os.environ["WARP_PORT"]), "version": "5"})
+    # Muse/Meta 的 UDP(QUIC)经 SOCKS 通道不稳时会出现页面能开、消息发不出;
+    # 拒绝 UDP 迫使客户端回落 TCP,长连接更可靠。
+    rules.append({"domain_suffix": meta_domains, "network": "udp",
+                  "action": "reject"})
     rules.append({"domain_suffix": meta_domains, "action": "resolve",
                   "server": "dns-warp", "strategy": "prefer_ipv6"})
     rules.append({"domain_suffix": meta_domains, "outbound": "warp-out"})
