@@ -50,6 +50,32 @@ ask() { # ask "提示" "默认值" -> 输出用户输入
   fi
 }
 
+read_password() { # read_password 变量名:逐字读取,屏幕只显示 *,支持粘贴和退格
+  local var_name="$1" char="" value=""
+  printf '密码(可直接粘贴,屏幕显示 *): '
+  while IFS= read -r -s -n 1 char; do
+    case "$char" in
+      ''|$'\n'|$'\r') break ;;
+      $'\177'|$'\b')
+        if [ -n "$value" ]; then
+          value="${value%?}"
+          printf '\b \b'
+        fi
+        ;;
+      $'\033')
+        # 忽略方向键等转义序列,避免把控制字符写进密码
+        read -r -s -n 2 -t 0.01 _ 2>/dev/null || true
+        ;;
+      *)
+        value+="$char"
+        printf '*'
+        ;;
+    esac
+  done
+  printf '\n'
+  printf -v "$var_name" '%s' "$value"
+}
+
 confirm() { # confirm "提示" -> 0=yes(默认是)
   local ans
   ans="$(ask "$1 (y/n)" "y")"
@@ -395,8 +421,7 @@ input_proxy() {
   P_USER="$(ask "账号(没有账号直接回车)" "")"
   P_PASS=""
   if [ -n "$P_USER" ]; then
-    read -r -s -p "密码(输入时不显示,输完回车): " P_PASS || true
-    echo
+    read_password P_PASS
   fi
   info "你输入的是: 协议=$P_PROTOCOL  地址=$P_HOST:$P_PORT  账号=${P_USER:-无}"
   info "正在直接测试这个 ISP 代理(还没保存,也没改节点)..."
