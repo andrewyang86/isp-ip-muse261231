@@ -227,7 +227,10 @@ dns_servers = [
 outbounds = [outbound,
              {"type": "direct", "tag": "direct"},
              {"type": "block", "tag": "block"}]
-rules = [{"ip_is_private": True, "outbound": "direct"}]
+# 先 sniff:节点核心转交过来的可能是 IP 而不是域名(客户端已解析/FakeIP),
+# 不嗅探 SNI 的话下面的域名分流规则匹配不到,Muse 会误走 ISP。
+rules = [{"action": "sniff"},
+         {"ip_is_private": True, "outbound": "direct"}]
 if split:
     # Muse/Meta 域名:经 WARP 出口 DoH 解析(优先 IPv6),再走 WARP 双栈。
     # 解析器看到 WARP IP,不会看到 VPS 原始 IP。
