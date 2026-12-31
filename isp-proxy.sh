@@ -16,7 +16,10 @@
 #
 # 与 WARP 脚本(wm/ww)的关系:互不修改对方。接入 ISP 前脚本会提醒暂停
 # wm/ww 的自动刷 IP,否则 WARP 刷 IP 后会执行菜单 3 把节点抢回 WARP 出口。
-# 想切回 WARP:跑 wm 或 ww 的菜单 3 即可(通道都保留着)。
+# 菜单 8 可独立开启 Muse/Meta 域名 WARP 分流:本脚本自己确保官方
+# cloudflare-warp 以 MASQUE 本地代理模式运行(127.0.0.1:40000),不依赖
+# wm 的菜单、通道或后台刷 IP;其余流量仍走 ISP。想全部切回 WARP 仍跑
+# wm 或 ww 的菜单 3。
 #
 # 适用: Debian / Ubuntu, root 运行, x86_64 或 arm64
 # 用法: bash <(curl -fsSL <本脚本 raw 地址>)  或  ./isp-proxy.sh
@@ -32,6 +35,11 @@ SCRIPT_URL="${ISP_SCRIPT_URL:-https://raw.githubusercontent.com/andrewyang86/isp
 SHORTCUT_PATH="${ISP_SHORTCUT_PATH:-/usr/local/bin/isp}"
 SYSTEMD_DIR="${ISP_SYSTEMD_DIR:-/etc/systemd/system}"
 TAG="isp-proxy"
+WARP_PORT="${ISP_WARP_PORT:-40000}"
+SPLIT_FILE="$STATE_DIR/muse-warp-split"
+# Muse 登录/聊天会经过 muse.ai 及 Meta 基础设施域名;整组走 WARP,
+# 避免登录域名走 ISP、聊天域名走 WARP 时出口来回跳。
+META_DOMAINS="muse.ai meta.com facebook.com facebook.net fbcdn.net fbsbx.com instagram.com cdninstagram.com messenger.com whatsapp.com whatsapp.net threads.com threads.net"
 
 red()   { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
@@ -153,7 +161,7 @@ singbox_version_ok() { # $1 = binary
   v="$("$1" version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+' | head -n1)"
   [ -n "$v" ] || return 1
   major="${v%%.*}"; minor="${v##*.}"
-  [ "$major" -gt 1 ] || { [ "$major" = "1" ] && [ "$minor" -ge 11 ]; }
+  [ "$major" -gt 1 ] || { [ "$major" = "1" ] && [ "$minor" -ge 12 ]; }
 }
 
 ensure_router_binary() {
@@ -193,7 +201,10 @@ ensure_router_binary() {
 write_router_config() {
   [ -f "$PROXY_FILE" ] || { red "还没有保存 ISP 代理信息,请先选菜单 1 输入。"; return 1; }
   mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR" 2>/dev/null || true
-  PROXY_FILE="$PROXY_FILE" ROUTER_CONFIG="$ROUTER_CONFIG" ISP_PORT="$ISP_PORT" python3 - <<'PYEOF'
+  local split=0
+  [ -f "$SPLIT_FILE" ] && split=1
+  PROXY_FILE="$PROXY_FILE" ROUTER_CONFIG="$ROUTER_CONFIG" ISP_PORT="$ISP_PORT" \
+  WARP_PORT="$WARP_PORT" MUSE_WARP_SPLIT="$split" META_DOMAINS="$META_DOMAINS" python3 - <<'PYEOF'
 import json, os, sys
 with open(os.environ["PROXY_FILE"], encoding="utf-8") as f:
     p = json.load(f)
@@ -208,28 +219,41 @@ else:
 if user:
     outbound["username"] = user
     outbound["password"] = password
+split = os.environ.get("MUSE_WARP_SPLIT") == "1"
+meta_domains = os.environ.get("META_DOMAINS", "").split()
+dns_servers = [
+    {"type": "https", "tag": "dns-isp", "server": "1.1.1.1", "detour": "isp-out"}
+]
+outbounds = [outbound,
+             {"type": "direct", "tag": "direct"},
+             {"type": "block", "tag": "block"}]
+rules = [{"ip_is_private": True, "outbound": "direct"}]
+if split:
+    # Muse/Meta 域名:经 WARP 出口 DoH 解析(优先 IPv6),再走 WARP 双栈。
+    # 解析器看到 WARP IP,不会看到 VPS 原始 IP。
+    dns_servers.append(
+        {"type": "https", "tag": "dns-warp", "server": "1.1.1.1", "detour": "warp-out"})
+    outbounds.append(
+        {"type": "socks", "tag": "warp-out", "server": "127.0.0.1",
+         "server_port": int(os.environ["WARP_PORT"]), "version": "5"})
+    rules.append({"domain_suffix": meta_domains, "action": "resolve",
+                  "server": "dns-warp", "strategy": "prefer_ipv6"})
+    rules.append({"domain_suffix": meta_domains, "outbound": "warp-out"})
+# 其余域名在通道内经 ISP 出口 DoH 解析,只取 IPv4(ISP 出口是 IPv4),
+# 解析器看到的是 ISP IP,不会看到 VPS 原始 IP
+rules.append({"action": "resolve", "server": "dns-isp", "strategy": "ipv4_only"})
+rules.append({"outbound": "isp-out"})
 cfg = {
     "log": {"level": "warn"},
-    "dns": {"servers": [
-        {"type": "https", "tag": "dns-isp", "server": "1.1.1.1", "detour": "isp-out"}
-    ]},
+    "dns": {"servers": dns_servers},
     "inbounds": [
         {"type": "socks", "tag": "in-isp", "listen": "127.0.0.1",
          "listen_port": int(os.environ["ISP_PORT"])}
     ],
-    "outbounds": [outbound,
-                  {"type": "direct", "tag": "direct"},
-                  {"type": "block", "tag": "block"}],
-    "route": {
-        "rules": [
-            {"ip_is_private": True, "outbound": "direct"},
-            # 域名在通道内经 ISP 出口 DoH 解析,只取 IPv4(ISP 出口是 IPv4),
-            # 解析器看到的是 ISP IP,不会看到 VPS 原始 IP
-            {"action": "resolve", "server": "dns-isp", "strategy": "ipv4_only"},
-            {"outbound": "isp-out"},
-        ],
-        "final": "block",
-    },
+    "outbounds": outbounds,
+    "route": {"rules": rules, "final": "block",
+              # sing-box 1.14 起必填;只作兜底,分流/ISP 域名都有显式 resolve 规则
+              "default_domain_resolver": {"server": "dns-isp", "strategy": "ipv4_only"}},
 }
 tmp = os.environ["ROUTER_CONFIG"] + ".tmp"
 with open(tmp, "w", encoding="utf-8") as f:
@@ -269,6 +293,170 @@ EOF
   systemctl is-active --quiet "$SERVICE_NAME" \
     || die "ISP 通道服务未运行: journalctl -u $SERVICE_NAME -n 50"
   green "ISP 通道已就绪: socks5://127.0.0.1:$ISP_PORT"
+}
+
+# ---------- Muse/Meta WARP 分流(菜单 8,独立于 wm) ----------
+
+warp_masque_ok() {
+  curl -s --max-time 5 --socks5-hostname "127.0.0.1:$WARP_PORT" \
+    https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q '^warp=on'
+}
+
+# 确保官方 cloudflare-warp 以 MASQUE 本地代理模式运行。已在运行就直接复用,
+# 不重连、不换出口;没装才安装,没注册才注册。不依赖 wm 的菜单和后台刷 IP。
+ensure_warp_masque() {
+  if warp_masque_ok; then
+    green "WARP MASQUE 已在运行 (127.0.0.1:$WARP_PORT),直接复用,不重连。"
+    return 0
+  fi
+  if ! command -v warp-cli >/dev/null 2>&1; then
+    info "未检测到官方 WARP 客户端,正在安装..."
+    command -v gpg >/dev/null 2>&1 || {
+      apt-get update && apt-get install -y gnupg || die "安装 gnupg 失败"
+    }
+    mkdir -p /usr/share/keyrings
+    curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
+      | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg \
+      || die "下载 Cloudflare 软件源密钥失败"
+    local codename
+    codename="$(. /etc/os-release 2>/dev/null; printf '%s' "${VERSION_CODENAME:-}")"
+    [ -n "$codename" ] || die "无法识别系统版本代号,无法添加 Cloudflare 软件源"
+    case "$codename" in
+      bookworm|trixie|jammy|noble|resolute) : ;;
+      lunar|mantic|oracular|plucky|questing) codename=noble ;;
+      forky|sid) codename=trixie ;;
+      *) yellow "未确认 Cloudflare 官方源是否支持 $codename,先按此代号尝试" ;;
+    esac
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $codename main" \
+      > /etc/apt/sources.list.d/cloudflare-client.list
+    if ! apt-get update; then
+      rm -f /etc/apt/sources.list.d/cloudflare-client.list
+      die "apt-get update 失败,已移除刚添加的 Cloudflare 软件源"
+    fi
+    apt-get install -y cloudflare-warp || die "安装 cloudflare-warp 失败"
+  fi
+  systemctl enable --now warp-svc >/dev/null 2>&1 || die "启动 warp-svc 服务失败"
+  sleep 2
+  if ! warp-cli --accept-tos registration show >/dev/null 2>&1; then
+    info "正在注册新的 WARP 账户..."
+    warp-cli --accept-tos registration new \
+      || die "WARP 注册失败,稍等几分钟再试(可能被限速)"
+  fi
+  # 先断开再改设置,确保 proxy 模式在 connect 之前生效,不接管整机路由
+  warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+  warp-cli --accept-tos tunnel protocol set MASQUE || die "切换 MASQUE 协议失败"
+  warp-cli --accept-tos mode proxy || die "切换本地代理模式失败"
+  warp-cli --accept-tos proxy port "$WARP_PORT" || die "设置代理端口失败"
+  warp-cli --accept-tos connect || die "WARP 连接失败"
+  local i
+  for i in $(seq 1 15); do
+    if warp_masque_ok; then
+      green "WARP MASQUE 已连接 (127.0.0.1:$WARP_PORT)。"
+      return 0
+    fi
+    sleep 2
+  done
+  die "WARP 连接超时,请运行 warp-cli status 查看状态"
+}
+
+# 判断某个核心是否已把全部流量接到 ISP 通道:输出 wired / notwired / notfound
+core_isp_state() { # $1=singbox|xray
+  local cfg
+  cfg="$(detect_config "$1" || true)"
+  [ -n "$cfg" ] && [ -f "$cfg" ] || { printf 'notfound'; return 0; }
+  CORE="$1" CFG="$cfg" TAG="$TAG" python3 - <<'PYEOF'
+import json, os
+try:
+    with open(os.environ["CFG"], encoding="utf-8") as f:
+        cfg = json.load(f)
+except Exception:
+    print("notfound"); raise SystemExit
+tag = os.environ["TAG"]
+if os.environ["CORE"] == "singbox":
+    wired = (cfg.get("route") or {}).get("final") == tag
+else:
+    rules = (cfg.get("routing") or {}).get("rules", [])
+    wired = any(r.get("network") == "tcp,udp" and r.get("outboundTag") == tag
+                for r in rules)
+print("wired" if wired else "notwired")
+PYEOF
+}
+
+# 菜单 8 前置检查:ISP 代理已保存、通道已运行、节点已切换到 ISP 通道。
+# 分流只在 ISP 通道内部生效;节点没接进来,开了分流设备也感觉不到。
+muse_split_preflight() {
+  if [ ! -f "$PROXY_FILE" ]; then
+    red "还没有执行过 ISP 代理输入:请先选菜单 1 输入并测试,再选菜单 3 把节点切到 ISP 通道,最后回来选菜单 8。"
+    return 1
+  fi
+  green "前置检查:ISP 代理已保存(菜单 1 已执行)。"
+  local ip=""
+  if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+    ip="$(channel_egress_ip)"
+  fi
+  if [ -n "$ip" ]; then
+    green "前置检查:ISP 通道运行中,当前出口 IP: $ip"
+  else
+    yellow "前置检查:ISP 通道未运行或拿不到出口 IP。先选菜单 4 测试,或菜单 1 重新输入。"
+    confirm_no "仍要继续操作分流吗?(ISP 通道不通时,除 Muse 外的流量也上不了网)" || return 1
+  fi
+  local sb_state xr_state wired=0
+  sb_state="$(core_isp_state singbox)"
+  xr_state="$(core_isp_state xray)"
+  [ "$sb_state" = "wired" ] && wired=$((wired + 1))
+  [ "$xr_state" = "wired" ] && wired=$((wired + 1))
+  if [ "$sb_state" = "wired" ] && [ "$xr_state" = "wired" ]; then
+    green "前置检查:sing-box 和 Xray 都已切换到 ISP 通道(菜单 3 已执行)。"
+  elif [ "$wired" -eq 1 ]; then
+    yellow "前置检查:只有一个核心已切换到 ISP 通道(sing-box=$sb_state,Xray=$xr_state)。"
+    yellow "没接进来的那个核心走的节点,分流不会生效;建议先选菜单 3 两个都接。"
+    confirm_no "仍要继续吗?" || return 1
+  else
+    yellow "前置检查:sing-box 和 Xray 都还没切换到 ISP 通道(sing-box=$sb_state,Xray=$xr_state)。"
+    yellow "分流只在 ISP 通道内部生效,节点没接进来,设备感觉不到。建议先选菜单 3 接入。"
+    confirm_no "仍要继续开启分流吗?(之后选菜单 3 接入即可生效)" || return 1
+  fi
+  return 0
+}
+
+toggle_muse_split() { # 菜单 8
+  require_root_debian
+  muse_split_preflight || { info "已取消,回到菜单"; return 1; }
+  ensure_router_binary
+  if [ -f "$SPLIT_FILE" ]; then
+    yellow "当前 Muse/Meta 分流: 已开启(Muse 走 WARP,其余走 ISP)。"
+    confirm_no "关闭分流,让 Muse 也走 ISP 吗?" || { info "保持开启,回到菜单"; return 0; }
+    rm -f "$SPLIT_FILE"
+    write_router_config || return 1
+    "$BIN_DIR/sing-box" check -c "$ROUTER_CONFIG" \
+      || { red "通道配置校验失败,请把上面的报错发给作者"; return 1; }
+    install_router_service
+    green "Muse/Meta 分流已关闭,全部流量走 ISP。"
+    return 0
+  fi
+  info "开启后:Muse/Meta 相关域名走 WARP 双栈出口(优先 IPv6),其余流量继续走 ISP。"
+  info "本脚本自己确保官方 WARP 客户端运行,不依赖 wm 的菜单、通道和自动刷 IP;"
+  info "WARP 已在运行时直接复用,不重连、不换出口。wm 的自动刷 IP 仍建议暂停,"
+  info "否则它刷完会执行菜单 3,把全部节点流量抢回 WARP。"
+  confirm "开启 Muse/Meta WARP 分流吗?" || { info "已取消,回到菜单"; return 0; }
+  ensure_warp_masque
+  mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR"
+  : > "$SPLIT_FILE"; chmod 600 "$SPLIT_FILE"
+  if ! write_router_config || ! "$BIN_DIR/sing-box" check -c "$ROUTER_CONFIG"; then
+    rm -f "$SPLIT_FILE"
+    write_router_config || true
+    red "分流配置生成/校验失败,已恢复为不分流。"
+    return 1
+  fi
+  install_router_service
+  local code
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 \
+    --socks5-hostname "127.0.0.1:$ISP_PORT" https://muse.ai/ 2>/dev/null || true)"
+  if [ -n "$code" ] && [ "$code" != "000" ]; then
+    green "Muse/Meta 分流已开启,muse.ai 经通道可达 (HTTP $code)。"
+  else
+    yellow "分流已开启,但 muse.ai 自检无响应;先实际打开 Muse 试试,不行选菜单 8 关闭。"
+  fi
 }
 
 # ---------- 测试 ----------
@@ -862,7 +1050,8 @@ quick_wire() { # 菜单 3
   patch_flow xray quick
   echo
   green "完成:sing-box + Xray 全部流量已切到 ISP 出口(私网地址仍直连)。"
-  green "想切回 WARP:跑 wm 或 ww 的菜单 3;想恢复 VPS 原出口:选本菜单 7。"
+  [ -f "$SPLIT_FILE" ] && green "Muse/Meta 分流保持开启:这些域名走 WARP,其余走 ISP。"
+  green "想全部切回 WARP:跑 wm 或 ww 的菜单 3;想恢复 VPS 原出口:选本菜单 7。"
 }
 
 stepwise_wire() { # 菜单 2
@@ -946,6 +1135,15 @@ PYEOF
   local ip
   ip="$(channel_egress_ip)"
   [ -n "$ip" ] && green "当前 ISP 出口 IP: $ip" || yellow "当前 ISP 出口 IP: 获取失败"
+  if [ -f "$SPLIT_FILE" ]; then
+    if warp_masque_ok; then
+      green "Muse/Meta 分流: 已开启,WARP 通道正常 (127.0.0.1:$WARP_PORT)"
+    else
+      yellow "Muse/Meta 分流: 已开启,但 WARP 通道无响应(选菜单 8 关开一次可修复)"
+    fi
+  else
+    info "Muse/Meta 分流: 未开启(选菜单 8 开启,Muse 走 WARP,其余走 ISP)"
+  fi
   local core label cfg
   for core in singbox xray; do
     [ "$core" = "singbox" ] && label="sing-box" || label="Xray"
@@ -1002,6 +1200,7 @@ main_menu() {
   echo "  5) 卸载 (自动先解除接入,再停通道并删账号密码)"
   echo "  6) 查看当前状态 (通道/出口/两个核心现在走哪个出口)"
   echo "  7) 解除节点 ISP 接入,恢复 VPS 原出口 (保留 ISP 通道)"
+  echo "  8) Muse/Meta WARP 分流开关 (Muse 走 WARP,其余走 ISP;独立于 wm)"
   echo "  0) 退出"
   case "$(ask "请输入序号" "3")" in
     1) input_proxy ;;
@@ -1011,6 +1210,7 @@ main_menu() {
     5) uninstall_all ;;
     6) show_status ;;
     7) unwire_all ;;
+    8) toggle_muse_split ;;
     0) info "已退出"; break ;;
     *) yellow "无效序号,请重新选择" ;;
   esac
